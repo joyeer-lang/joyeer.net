@@ -1,0 +1,691 @@
+import Foundation
+import System
+
+// The joyeer.net web server, written in pure Joyeer.
+//
+// Serves:
+//   /                  Homepage (content/index.md + recent blog posts)
+//   /specs/, /specs/*  Language specification from the joyeer submodule
+//   /blog/, /blog/*    Blog index and articles from content/blog/
+//   /feed.xml          RSS 2.0 feed of published blog posts (also /blog/rss.xml)
+//   /assets/*          Static images and assets from content/assets/
+//   /*                 Additional pages/sections under content/ (with 301 fallback
+//                      for legacy top-level spec URLs)
+//   /healthz           Health probe endpoint
+
+struct Settings {
+    let contentRoot: String
+    let specsRoot: String
+    let address: String
+    let port: Int
+    let workers: Int
+    let title: String
+    let siteUrl: String
+    let parentLinkBase: String
+    let repoUrl: String
+    let showHelp: Bool
+}
+
+private let defaultWorkers: Int = 4
+private let maximumWorkers: Int = 64
+private let sendTimeoutMillis: Int = 15000
+private let maximumPageBytes: Int = 1048576
+private let maximumAssetBytes: Int = 4194304
+
+private func report(message: String) {
+    match writeStderr(contents: message + "\n") {
+        .Ok(_) => { },
+        .Err(_) => { },
+    }
+}
+
+private func describe(error: NetworkError): String {
+    return match error {
+        .InvalidInput(code) => "invalid address, port or size (platform code " + decimalString(value: code) + ")",
+        .AddressInUse(code) => "address already in use (platform code " + decimalString(value: code) + ")",
+        .AddressNotAvailable(code) => "address not available on this machine (platform code " + decimalString(value: code) + ")",
+        .PermissionDenied(code) => "permission denied (platform code " + decimalString(value: code) + ")",
+        .ConnectionRefused(code) => "connection refused (platform code " + decimalString(value: code) + ")",
+        .ConnectionReset(code) => "connection reset (platform code " + decimalString(value: code) + ")",
+        .TimedOut(code) => "timed out (platform code " + decimalString(value: code) + ")",
+        _ => "network failure",
+    }
+}
+
+private func parsePort(text: String): Optional<Int> {
+    if text.count == 0 || text.count > 5 { return .None }
+    var number = 0
+    var index = 0
+    while index < text.count {
+        let digit = byteToInt(value: text[index]) - 48
+        if digit < 0 || digit > 9 { return .None }
+        number = number * 10 + digit
+        index = index + 1
+    }
+    if number > 65535 { return .None }
+    return .Some(number)
+}
+
+private func readEnv(name: String): Optional<String> {
+    return match environmentVariable(name: name) {
+        .Ok(value) => match value {
+            .Some(text) => if text.count != 0 { .Some(text) } else { .None },
+            .None => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+private func usage(): String {
+    return "usage: joyeer-site [--content dir] [--specs dir] [--address a.b.c.d] [--port n]\n" +
+        "                   [--workers n] [--title text] [--site-url url]\n" +
+        "                   [--parent-base-url url] [--repo-url url]\n" +
+        "  --content           site content directory (env: CONTENT_ROOT, default: content)\n" +
+        "  --specs             language specs directory (env: SPECS_ROOT, default: specs)\n" +
+        "  --address           IPv4 address to listen on (env: BIND_ADDRESS, default: 127.0.0.1)\n" +
+        "  --port              TCP port, 0 picks a free one (env: PORT/WEBSITES_PORT, default: 8080)\n" +
+        "  --workers           number of worker tasks, 1 to 64 (env: WORKERS, default: 4)\n" +
+        "  --title             site brand title (env: SITE_TITLE, default: Joyeer)\n" +
+        "  --site-url          canonical site URL for RSS (env: SITE_URL, default: https://joyeer.net)\n" +
+        "  --parent-base-url   base URL for rewriting ../ links in specs (env: PARENT_BASE_URL)\n" +
+        "  --repo-url          GitHub repository URL shown in the header (env: REPO_URL)"
+}
+
+private func parseArguments(args: [String]): Result<Settings, String> {
+    var contentRoot = match readEnv(name: "CONTENT_ROOT") { .Some(v) => v, .None => "content", }
+    var specsRoot = match readEnv(name: "SPECS_ROOT") { .Some(v) => v, .None => "specs", }
+    var address = match readEnv(name: "BIND_ADDRESS") { .Some(v) => v, .None => "127.0.0.1", }
+    var port = 8080
+    let envPort: Optional<String> = match readEnv(name: "PORT") {
+        .Some(v) => .Some(v),
+        .None => readEnv(name: "WEBSITES_PORT"),
+    }
+    match envPort {
+        .Some(text) => {
+            match parsePort(text: text) {
+                .Some(value) => { port = value },
+                .None => { return .Err("PORT must be a number from 0 to 65535") },
+            }
+        },
+        .None => { },
+    }
+    var workers = defaultWorkers
+    match readEnv(name: "WORKERS") {
+        .Some(text) => {
+            match parsePort(text: text) {
+                .Some(value) => {
+                    if value < 1 || value > maximumWorkers { return .Err("WORKERS must be a number from 1 to 64") }
+                    workers = value
+                },
+                .None => { return .Err("WORKERS must be a number from 1 to 64") },
+            }
+        },
+        .None => { },
+    }
+    var title = match readEnv(name: "SITE_TITLE") { .Some(v) => v, .None => "Joyeer", }
+    var siteUrl = match readEnv(name: "SITE_URL") { .Some(v) => v, .None => "https://joyeer.net", }
+    var parentLinkBase = match readEnv(name: "PARENT_BASE_URL") {
+        .Some(v) => v,
+        .None => "https://github.com/joyeer-lang/joyeer/blob/main",
+    }
+    var repoUrl = match readEnv(name: "REPO_URL") {
+        .Some(v) => v,
+        .None => "https://github.com/joyeer-lang/joyeer",
+    }
+
+    var index = 0
+    while index < args.count {
+        let option = args[index]
+        if option == "--help" || option == "-h" {
+            return .Ok(Settings(contentRoot: contentRoot, specsRoot: specsRoot, address: address,
+                port: port, workers: workers, title: title, siteUrl: siteUrl,
+                parentLinkBase: parentLinkBase, repoUrl: repoUrl, showHelp: true))
+        }
+        if option == "--content" || option == "--specs" || option == "--address" ||
+            option == "--port" || option == "--workers" || option == "--title" ||
+            option == "--site-url" || option == "--parent-base-url" || option == "--repo-url" {
+            if index + 1 >= args.count { return .Err(option + " needs a value") }
+            let valueText = args[index + 1]
+            if option == "--content" {
+                contentRoot = valueText
+            } else if option == "--specs" {
+                specsRoot = valueText
+            } else if option == "--address" {
+                address = valueText
+            } else if option == "--title" {
+                title = valueText
+            } else if option == "--site-url" {
+                siteUrl = valueText
+            } else if option == "--parent-base-url" {
+                parentLinkBase = valueText
+            } else if option == "--repo-url" {
+                repoUrl = valueText
+            } else if option == "--workers" {
+                match parsePort(text: valueText) {
+                    .Some(value) => {
+                        if value < 1 || value > maximumWorkers { return .Err("--workers must be a number from 1 to 64") }
+                        workers = value
+                    },
+                    .None => { return .Err("--workers must be a number from 1 to 64") },
+                }
+            } else {
+                match parsePort(text: valueText) {
+                    .Some(value) => { port = value },
+                    .None => { return .Err("--port must be a number from 0 to 65535") },
+                }
+            }
+            index = index + 2
+        } else {
+            return .Err("unknown option " + option)
+        }
+    }
+    return .Ok(Settings(contentRoot: contentRoot, specsRoot: specsRoot, address: address,
+        port: port, workers: workers, title: title, siteUrl: siteUrl,
+        parentLinkBase: parentLinkBase, repoUrl: repoUrl, showHelp: false))
+}
+
+private func readBounded(path: String, maxBytes: Int): Result<String, FileSystemError> {
+    // One byte over the limit tells "exactly the limit" from "too large".
+    return readFilePrefix(path: path, maximumBytes: maxBytes + 1)
+}
+
+private func computeEtag(body: String): String {
+    return match sha256(bytes: body.utf8()) {
+        .Some(digest) => "\"" + substring(text: digest, start: 0, end: 16) + "\"",
+        .None => "",
+    }
+}
+
+private func cachedResponse(head: String, contentType: String, body: String,
+    sendBody: Bool, maxAgeSeconds: Int): String {
+    let etag = computeEtag(body: body)
+    var cacheHeaders = "Cache-Control: public, max-age=" + decimalString(value: maxAgeSeconds) + "\r\n"
+    if etag.count != 0 {
+        cacheHeaders = cacheHeaders + "ETag: " + etag + "\r\n"
+        match findHeader(head: head, name: "if-none-match") {
+            .Some(clientTag) => {
+                if etagMatches(headerValue: clientTag, etag: etag) {
+                    return httpNotModified(extraHeaders: cacheHeaders)
+                }
+            },
+            .None => { },
+        }
+    }
+    return httpResponse(status: 200, reason: "OK", contentType: contentType,
+        body: body, sendBody: sendBody, extraHeaders: cacheHeaders)
+}
+
+private func respondNotFound(site: SiteConfig, sendBody: Bool): String {
+    return httpResponse(status: 404, reason: "Not Found", contentType: "text/html; charset=utf-8",
+        body: errorPage(site: site, status: 404, message: "Not Found"), sendBody: sendBody,
+        extraHeaders: "Cache-Control: no-store\r\n")
+}
+
+private func respondServerError(site: SiteConfig, sendBody: Bool): String {
+    return httpResponse(status: 500, reason: "Internal Server Error", contentType: "text/html; charset=utf-8",
+        body: errorPage(site: site, status: 500, message: "Internal Server Error"), sendBody: sendBody,
+        extraHeaders: "Cache-Control: no-store\r\n")
+}
+
+private func blogDirectory(contentRoot: String): String {
+    return match joinPath(base: contentRoot, path: "blog") {
+        .Ok(p) => p,
+        .Err(_) => "",
+    }
+}
+
+private func assetsDirectory(contentRoot: String): String {
+    return match joinPath(base: contentRoot, path: "assets") {
+        .Ok(p) => p,
+        .Err(_) => "",
+    }
+}
+
+private func respondSpecs(site: SiteConfig, head: String, path: String, sendBody: Bool): String {
+    if !site.hasSpecs { return respondNotFound(site: site, sendBody: sendBody) }
+    if path == "/specs" {
+        return httpRedirect(status: 301, reason: "Moved Permanently", location: "/specs/", sendBody: sendBody)
+    }
+    let rel = substring(text: path, start: 6, end: path.count)
+    let resolved = match resolvePageTarget(root: site.specsRoot, urlPrefix: "/specs", relativeTarget: rel) {
+        .Some(value) => value,
+        .None => { return respondNotFound(site: site, sendBody: sendBody) },
+    }
+    if resolved.needsRedirect {
+        return httpRedirect(status: 301, reason: "Moved Permanently", location: resolved.canonicalHref, sendBody: sendBody)
+    }
+    let source = match readBounded(path: resolved.filePath, maxBytes: maximumPageBytes) {
+        .Ok(text) => text,
+        .Err(_) => { return respondServerError(site: site, sendBody: sendBody) },
+    }
+    if source.count > maximumPageBytes { return respondServerError(site: site, sendBody: sendBody) }
+
+    let doc = renderMarkdownDocument(source: source, parentLinkBase: site.parentLinkBase)
+    let pageTitle = if doc.title.count != 0 { doc.title } else { "Language Specification" }
+    let pager = buildChapterPagerHtml(nav: site.specsNav, currentHref: resolved.canonicalHref)
+    let body = renderPage(site: site, pageTitle: pageTitle, body: doc.html, headings: doc.headings,
+        activeSection: "/specs/", sidebarNav: site.specsNav, currentHref: resolved.canonicalHref,
+        pagerHtml: pager, metaHtml: "")
+    return cachedResponse(head: head, contentType: "text/html; charset=utf-8", body: body,
+        sendBody: sendBody, maxAgeSeconds: 60)
+}
+
+private func respondBlog(site: SiteConfig, head: String, path: String, sendBody: Bool): String {
+    if path == "/blog" {
+        return httpRedirect(status: 301, reason: "Moved Permanently", location: "/blog/", sendBody: sendBody)
+    }
+    let blogDir = blogDirectory(contentRoot: site.contentRoot)
+    let posts = discoverBlogPosts(blogDir: blogDir)
+
+    if path == "/blog/" || path == "/blog/index.md" || path == "/blog/README.md" {
+        var introHtml = ""
+        match resolvePageTarget(root: blogDir, urlPrefix: "/blog", relativeTarget: "/") {
+            .Some(introPage) => {
+                match readBounded(path: introPage.filePath, maxBytes: maximumPageBytes) {
+                    .Ok(text) => {
+                        if text.count <= maximumPageBytes {
+                            introHtml = renderMarkdownDocument(source: text, parentLinkBase: "").html
+                        }
+                    },
+                    .Err(_) => { },
+                }
+            },
+            .None => { },
+        }
+        let bodyHtml = renderBlogIndexHtml(posts: posts, introHtml: introHtml)
+        let page = renderPage(site: site, pageTitle: "Blog", body: bodyHtml, headings: [],
+            activeSection: "/blog/", sidebarNav: [], currentHref: "/blog/", pagerHtml: "", metaHtml: "")
+        return cachedResponse(head: head, contentType: "text/html; charset=utf-8", body: page,
+            sendBody: sendBody, maxAgeSeconds: 60)
+    }
+
+    var slug = substring(text: path, start: 6, end: path.count)
+    if endsWith(text: slug, suffix: ".md") && slug.count > 3 {
+        slug = substring(text: slug, start: 0, end: slug.count - 3)
+    }
+    if !isSafeSegment(segment: slug) { return respondNotFound(site: site, sendBody: sendBody) }
+    let postIndex = findBlogPostIndex(posts: posts, slug: slug)
+    if postIndex < 0 { return respondNotFound(site: site, sendBody: sendBody) }
+    let post = posts[postIndex]
+
+    let source = match readBounded(path: post.filePath, maxBytes: maximumPageBytes) {
+        .Ok(text) => text,
+        .Err(_) => { return respondServerError(site: site, sendBody: sendBody) },
+    }
+    if source.count > maximumPageBytes { return respondServerError(site: site, sendBody: sendBody) }
+
+    let doc = renderMarkdownDocument(source: source, parentLinkBase: "")
+    let metaHtml = renderBlogPostMetaHtml(post: post)
+    let pagerHtml = renderBlogPagerHtml(posts: posts, currentIndex: postIndex)
+    var articleBody = doc.html
+    // If the post uses front matter `title:` without an explicit H1 in the body, emit one.
+    var hasH1 = false
+    var hIdx = 0
+    while hIdx < doc.headings.count {
+        if doc.headings[hIdx].level == 1 {
+            hasH1 = true
+            break
+        }
+        hIdx = hIdx + 1
+    }
+    if !hasH1 {
+        articleBody = "<h1>" + escapeHtml(text: post.title) + "</h1>\n" + articleBody
+    }
+    let page = renderPage(site: site, pageTitle: post.title, body: articleBody, headings: doc.headings,
+        activeSection: "/blog/", sidebarNav: [], currentHref: post.href, pagerHtml: pagerHtml,
+        metaHtml: metaHtml)
+    return cachedResponse(head: head, contentType: "text/html; charset=utf-8", body: page,
+        sendBody: sendBody, maxAgeSeconds: 60)
+}
+
+private func respondFeed(site: SiteConfig, head: String, sendBody: Bool): String {
+    let blogDir = blogDirectory(contentRoot: site.contentRoot)
+    let posts = discoverBlogPosts(blogDir: blogDir)
+    let xml = renderRssFeed(siteTitle: site.title, siteUrl: site.siteUrl, posts: posts)
+    return cachedResponse(head: head, contentType: "application/rss+xml; charset=utf-8", body: xml,
+        sendBody: sendBody, maxAgeSeconds: 300)
+}
+
+private func respondAsset(site: SiteConfig, head: String, path: String, sendBody: Bool): String {
+    let assetsDir = assetsDirectory(contentRoot: site.contentRoot)
+    let rel = substring(text: path, start: 7, end: path.count)
+    let asset = match resolveAssetTarget(assetsRoot: assetsDir, relativeTarget: rel) {
+        .Some(value) => value,
+        .None => { return respondNotFound(site: site, sendBody: sendBody) },
+    }
+    let bytes = match readBounded(path: asset.filePath, maxBytes: maximumAssetBytes) {
+        .Ok(data) => data,
+        .Err(_) => { return respondServerError(site: site, sendBody: sendBody) },
+    }
+    if bytes.count > maximumAssetBytes { return respondServerError(site: site, sendBody: sendBody) }
+    return cachedResponse(head: head, contentType: asset.contentType, body: bytes,
+        sendBody: sendBody, maxAgeSeconds: 3600)
+}
+
+private func respondHome(site: SiteConfig, head: String, sendBody: Bool): String {
+    let resolved = match resolvePageTarget(root: site.contentRoot, urlPrefix: "", relativeTarget: "/") {
+        .Some(value) => value,
+        .None => { return respondNotFound(site: site, sendBody: sendBody) },
+    }
+    let source = match readBounded(path: resolved.filePath, maxBytes: maximumPageBytes) {
+        .Ok(text) => text,
+        .Err(_) => { return respondServerError(site: site, sendBody: sendBody) },
+    }
+    if source.count > maximumPageBytes { return respondServerError(site: site, sendBody: sendBody) }
+
+    let doc = renderMarkdownDocument(source: source, parentLinkBase: "")
+    let blogDir = blogDirectory(contentRoot: site.contentRoot)
+    let posts = discoverBlogPosts(blogDir: blogDir)
+    let recentHtml = renderRecentPostsHtml(posts: posts, limit: 5)
+    var headerHtml = ""
+    if doc.frontMatter.title.count != 0 || doc.frontMatter.summary.count != 0 {
+        let headingText = if doc.frontMatter.title.count != 0 { doc.frontMatter.title } else { site.title }
+        headerHtml = "<div class=\"home-header\"><img class=\"home-logo\" src=\"/assets/logo.png\" alt=\"" +
+            escapeHtml(text: headingText) + " logo\" width=\"64\" height=\"64\"><div><h1 class=\"home-title\">" +
+            escapeHtml(text: headingText) + "</h1>"
+        if doc.frontMatter.summary.count != 0 {
+            headerHtml = headerHtml + "<p class=\"home-tagline\">" + escapeHtml(text: doc.frontMatter.summary) + "</p>"
+        }
+        headerHtml = headerHtml + "</div></div>\n"
+    }
+    let page = renderPage(site: site, pageTitle: site.title, body: headerHtml + doc.html + recentHtml,
+        headings: [], activeSection: "/", sidebarNav: [], currentHref: "/", pagerHtml: "", metaHtml: "")
+    return cachedResponse(head: head, contentType: "text/html; charset=utf-8", body: page,
+        sendBody: sendBody, maxAgeSeconds: 60)
+}
+
+private func respondContentPage(site: SiteConfig, head: String, path: String, sendBody: Bool): String {
+    match resolvePageTarget(root: site.contentRoot, urlPrefix: "", relativeTarget: path) {
+        .Some(resolved) => {
+            if resolved.needsRedirect {
+                return httpRedirect(status: 301, reason: "Moved Permanently", location: resolved.canonicalHref,
+                    sendBody: sendBody)
+            }
+            let source = match readBounded(path: resolved.filePath, maxBytes: maximumPageBytes) {
+                .Ok(text) => text,
+                .Err(_) => { return respondServerError(site: site, sendBody: sendBody) },
+            }
+            if source.count > maximumPageBytes { return respondServerError(site: site, sendBody: sendBody) }
+            let doc = renderMarkdownDocument(source: source, parentLinkBase: "")
+            let pageTitle = if doc.title.count != 0 { doc.title } else { site.title }
+            let page = renderPage(site: site, pageTitle: pageTitle, body: doc.html, headings: doc.headings,
+                activeSection: path, sidebarNav: [], currentHref: resolved.canonicalHref,
+                pagerHtml: "", metaHtml: "")
+            return cachedResponse(head: head, contentType: "text/html; charset=utf-8", body: page,
+                sendBody: sendBody, maxAgeSeconds: 60)
+        },
+        .None => { },
+    }
+
+    // Legacy compatibility: redirect old top-level spec URLs (e.g. /00-preamble.md)
+    // to /specs/<chapter>.
+    if site.hasSpecs {
+        match resolvePageTarget(root: site.specsRoot, urlPrefix: "/specs", relativeTarget: path) {
+            .Some(specPage) => {
+                return httpRedirect(status: 301, reason: "Moved Permanently", location: specPage.canonicalHref,
+                    sendBody: sendBody)
+            },
+            .None => { },
+        }
+    }
+    return respondNotFound(site: site, sendBody: sendBody)
+}
+
+// The full response bytes for one request head.
+private func respond(site: SiteConfig, head: String): String {
+    let parsed = parseRequest(head: head)
+    let request = match parsed {
+        .Some(value) => value,
+        .None => Request(method: "", target: ""),
+    }
+    if request.method.count == 0 {
+        return httpResponse(status: 400, reason: "Bad Request", contentType: "text/html; charset=utf-8",
+            body: errorPage(site: site, status: 400, message: "Bad Request"), sendBody: true,
+            extraHeaders: "Cache-Control: no-store\r\n")
+    }
+    if request.method != "GET" && request.method != "HEAD" {
+        return httpResponse(status: 405, reason: "Method Not Allowed", contentType: "text/html; charset=utf-8",
+            body: errorPage(site: site, status: 405, message: "Method Not Allowed"), sendBody: true,
+            extraHeaders: "Allow: GET, HEAD\r\nCache-Control: no-store\r\n")
+    }
+    let sendBody = request.method == "GET"
+    let path = requestPathOnly(target: request.target)
+
+    if path == "/healthz" {
+        return httpResponse(status: 200, reason: "OK", contentType: "text/plain; charset=utf-8",
+            body: "ok\n", sendBody: sendBody, extraHeaders: "Cache-Control: no-store\r\n")
+    }
+    if path == "/feed.xml" || path == "/blog/rss.xml" {
+        return respondFeed(site: site, head: head, sendBody: sendBody)
+    }
+    if path == "/specs" || startsWith(text: path, prefix: "/specs/") {
+        return respondSpecs(site: site, head: head, path: path, sendBody: sendBody)
+    }
+    if path == "/blog" || startsWith(text: path, prefix: "/blog/") {
+        return respondBlog(site: site, head: head, path: path, sendBody: sendBody)
+    }
+    if startsWith(text: path, prefix: "/assets/") {
+        return respondAsset(site: site, head: head, path: path, sendBody: sendBody)
+    }
+    if path == "/" || path == "/index.md" || path == "/README.md" {
+        return respondHome(site: site, head: head, sendBody: sendBody)
+    }
+    return respondContentPage(site: site, head: head, path: path, sendBody: sendBody)
+}
+
+private func serveConnection(connection: inout TcpConnection, site: SiteConfig) {
+    var response = ""
+    let head = readRequestHead(connection: connection)
+    match head {
+        .Ok(text) => { response = respond(site: site, head: text) },
+        .Err(error) => {
+            match error {
+                .Closed => { },
+                .TooLarge => {
+                    response = httpResponse(status: 431, reason: "Request Header Fields Too Large",
+                        contentType: "text/html; charset=utf-8",
+                        body: errorPage(site: site, status: 431, message: "Request Header Fields Too Large"),
+                        sendBody: true, extraHeaders: "Cache-Control: no-store\r\n")
+                },
+                .TimedOut => {
+                    response = httpResponse(status: 408, reason: "Request Timeout",
+                        contentType: "text/html; charset=utf-8",
+                        body: errorPage(site: site, status: 408, message: "Request Timeout"),
+                        sendBody: true, extraHeaders: "Cache-Control: no-store\r\n")
+                },
+                .Clock(_) => {
+                    report(message: "could not read the request-head deadline clock")
+                    response = httpResponse(status: 500, reason: "Internal Server Error",
+                        contentType: "text/html; charset=utf-8",
+                        body: errorPage(site: site, status: 500, message: "Internal Server Error"),
+                        sendBody: true, extraHeaders: "Cache-Control: no-store\r\n")
+                },
+                .Network(_) => { },
+            }
+        },
+    }
+    if response.count != 0 {
+        match tcpSendWithin(connection: &connection, contents: response, timeoutMillis: sendTimeoutMillis) {
+            .Ok(_) => { },
+            .Err(failure) => { report(message: "send failed: " + describe(error: failure)) },
+        }
+    }
+}
+
+struct Worker {
+    var inbox: ChannelReceiver<TcpConnection>
+    var ready: ChannelSender<Void>
+    var site: SiteConfig
+}
+
+private func work(worker: consuming Worker): Int {
+    var served = 0
+    var running = true
+    while running {
+        match worker.ready.send(value: consume ()) {
+            .Ok(_) => { },
+            .Err(_) => { return served },
+        }
+        match worker.inbox.receive() {
+            .Ok(connection) => {
+                var active = consume connection
+                serveConnection(connection: &active, site: worker.site)
+                match tcpCloseConnection(connection: consume active) {
+                    .Ok(_) => { },
+                    .Err(failure) => { report(message: "close failed: " + describe(error: failure)) },
+                }
+                served = served + 1
+            },
+            .Err(_) => { running = false },
+        }
+    }
+    return served
+}
+
+private func serve(listener: TcpListener, site: SiteConfig, workerCount: Int): Int {
+    var senders: [ChannelSender<TcpConnection>] = []
+    var idle: [ChannelReceiver<Void>] = []
+    var workers: [JoinHandle<Int>] = []
+    var created = 0
+    while created < workerCount {
+        var sender: ChannelSender<TcpConnection>
+        var receiver: ChannelReceiver<TcpConnection>
+        var ready: ChannelSender<Void>
+        var availability: ChannelReceiver<Void>
+        channel(capacity: 1, sender: &sender, receiver: &receiver)
+        channel(capacity: 1, sender: &ready, receiver: &availability)
+        &workers.append(element: consume spawn(function: work,
+            input: consume Worker(inbox: consume receiver, ready: consume ready, site: site)))
+        &senders.append(element: consume sender)
+        &idle.append(element: consume availability)
+        created = created + 1
+    }
+
+    var consecutiveFailures = 0
+    while consecutiveFailures < 16 {
+        match tcpAccept(listener: listener, timeoutMillis: -1) {
+            .Ok(connection) => {
+                consecutiveFailures = 0
+                let next = waitForChannel(receivers: idle)
+                match idle[next].receive() {
+                    .Ok(_) => {
+                        match senders[next].send(value: consume connection) {
+                            .Ok(_) => { },
+                            .Err(_) => {
+                                report(message: "an idle worker closed its inbox")
+                                consecutiveFailures = 16
+                            },
+                        }
+                    },
+                    .Err(_) => {
+                        report(message: "a worker stopped before shutdown")
+                        consecutiveFailures = 16
+                    },
+                }
+            },
+            .Err(failure) => {
+                consecutiveFailures = consecutiveFailures + 1
+                report(message: "connection failed: " + describe(error: failure))
+            },
+        }
+    }
+
+    while true {
+        let popped = &senders.removeLast()
+        match consume popped {
+            .Some(sender) => { consume sender.close() },
+            .None => { break },
+        }
+    }
+    consume senders.consumeEmpty()
+    while true {
+        match &idle.removeLast() {
+            .Some(receiver) => { consume receiver.close() },
+            .None => { break },
+        }
+    }
+    consume idle.consumeEmpty()
+    var served = 0
+    while true {
+        let popped = &workers.removeLast()
+        match consume popped {
+            .Some(handle) => {
+                let count = consume handle.join()
+                served = served + count
+            },
+            .None => { break },
+        }
+    }
+    consume workers.consumeEmpty()
+    print(value: "Stopped after serving " + decimalString(value: served) + " connection(s)")
+    return 1
+}
+
+private func run(settings: Settings, site: SiteConfig): Result<Int, NetworkError> {
+    let listener = tcpListen(address: settings.address, port: settings.port, backlog: 64)?
+    var shown = settings.port
+    match tcpLocalPort(listener: listener) {
+        .Ok(actual) => { shown = actual },
+        .Err(_) => { },
+    }
+    print(value: "Serving joyeer.net (content: " + site.contentRoot + ", specs: " +
+        decimalString(value: site.specsNav.count) + " chapters) at http://" +
+        settings.address + ":" + decimalString(value: shown) + "/ with " +
+        decimalString(value: settings.workers) + " workers")
+    let status = serve(listener: listener, site: site, workerCount: settings.workers)
+    match tcpCloseListener(listener: consume listener) {
+        .Ok(_) => { },
+        .Err(_) => { },
+    }
+    return .Ok(status)
+}
+
+func main(args: [String]): Int {
+    var settings = Settings(contentRoot: "content", specsRoot: "specs",
+        address: "127.0.0.1", port: 8080, workers: defaultWorkers, title: "Joyeer",
+        siteUrl: "https://joyeer.net", parentLinkBase: "https://github.com/joyeer-lang/joyeer/blob/main",
+        repoUrl: "https://github.com/joyeer-lang/joyeer", showHelp: false)
+    var invalid = false
+    match parseArguments(args: args) {
+        .Ok(parsed) => { settings = parsed },
+        .Err(message) => {
+            report(message: message)
+            report(message: usage())
+            invalid = true
+        },
+    }
+    if invalid { return 2 }
+    if settings.showHelp {
+        print(value: usage())
+        return 0
+    }
+
+    if !isDirectory(path: settings.contentRoot) {
+        report(message: "content directory not found: " + settings.contentRoot)
+        return 2
+    }
+
+    let hasSpecs = isDirectory(path: settings.specsRoot)
+    let specsNav: [NavItem] = if hasSpecs { discoverSpecsNavigation(specsRoot: settings.specsRoot) } else { [] }
+    let topNav = discoverTopNavigation(contentRoot: settings.contentRoot, hasSpecs: hasSpecs)
+    let site = SiteConfig(
+        contentRoot: settings.contentRoot,
+        specsRoot: settings.specsRoot,
+        hasSpecs: hasSpecs,
+        title: settings.title,
+        siteUrl: settings.siteUrl,
+        parentLinkBase: settings.parentLinkBase,
+        repoUrl: settings.repoUrl,
+        topNav: topNav,
+        specsNav: specsNav
+    )
+
+    var status = 1
+    match run(settings: settings, site: site) {
+        .Ok(code) => { status = code },
+        .Err(error) => {
+            report(message: "cannot listen on " + settings.address + ": " + describe(error: error))
+        },
+    }
+    return status
+}
