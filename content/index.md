@@ -30,12 +30,12 @@ func main() {
 
 ## Featured Projects
 
-- **[joyeer-lang/joyeer](https://github.com/joyeer-lang/joyeer)** — The Joyeer
+- **[joyeer](https://github.com/joyeer-lang/joyeer)** — The Joyeer
   language, compiler, LLVM backend, standard library, and `fern` build tool.
-- **[joyeer-lang/joyeer-remote-desktop](https://github.com/joyeer-lang/joyeer-remote-desktop)** —
+- **[joyeer-remote-desktop](https://github.com/joyeer-lang/joyeer-remote-desktop)** —
   Native, low-latency macOS RDP server for Windows Remote Desktop
   (`mstsc.exe`), built in pure Joyeer.
-- **[joyeer-lang/joyeer.net](https://github.com/joyeer-lang/joyeer.net)** —
+- **[joyeer.net](https://github.com/joyeer-lang/joyeer.net)** —
   This website (specs, blog, and docs), served by pure Joyeer.
 
 Read [Why Joyeer](/specs/00-preamble.md) · Browse the
