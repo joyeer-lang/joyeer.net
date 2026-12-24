@@ -78,7 +78,7 @@ def main() -> int:
         status, headers, body = request(port, "GET", "/")
         text = body.decode("utf-8")
         assert status == 200, f"/ failed: {status}"
-        assert "Joyeer" in text and "Latest from the Blog" in text and "Hello, joyeer.net" in text
+        assert "Joyeer" in text and "Latest from the Blog" in text and "Building an RDP Server on macOS in Joyeer" in text
         etag = headers.get("ETag")
         assert etag, "missing ETag header on /"
 
@@ -96,16 +96,16 @@ def main() -> int:
 
         status, _, body = request(port, "GET", "/blog/")
         text = body.decode("utf-8")
-        assert status == 200 and "Hello, joyeer.net" in text and "2026-12-23" in text
+        assert status == 200 and "Building an RDP Server on macOS in Joyeer" in text and "2026-12-24" in text
 
-        status, _, body = request(port, "GET", "/blog/2026-12-23-hello-joyeer-net")
+        status, _, body = request(port, "GET", "/blog/2026-12-24-macos-rdp-server-in-joyeer")
         text = body.decode("utf-8")
-        assert status == 200 and "Hello, joyeer.net" in text and "Joyeer Team" in text and "announcement" in text
+        assert status == 200 and "Building an RDP Server on macOS in Joyeer" in text and "Qing Xu" in text and "rdp" in text
 
         status, headers, body = request(port, "GET", "/feed.xml")
         xml = body.decode("utf-8")
         assert status == 200 and "application/rss+xml" in headers.get("Content-Type", "")
-        assert "<rss version=\"2.0\">" in xml and "https://joyeer.net/blog/2026-12-23-hello-joyeer-net" in xml
+        assert "<rss version=\"2.0\">" in xml and "https://joyeer.net/blog/2026-12-24-macos-rdp-server-in-joyeer" in xml
 
         # 6. Top-level extra page (/about) and static asset (/assets/logo.png)
         status, _, body = request(port, "GET", "/about")
@@ -114,6 +114,9 @@ def main() -> int:
 
         status, headers, body = request(port, "GET", "/assets/logo.png")
         assert status == 200 and headers.get("Content-Type") == "image/png" and body[:4] == b"\x89PNG"
+
+        status, headers, body = request(port, "GET", "/assets/windows-rdp-macos.gif")
+        assert status == 200 and headers.get("Content-Type") == "image/gif" and body[:6] == b"GIF89a"
 
         # 7. Specs section + legacy top-level spec redirect (when specs exist)
         if specs_dir.is_dir():
