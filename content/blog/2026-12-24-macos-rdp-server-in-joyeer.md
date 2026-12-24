@@ -3,30 +3,32 @@ title: Building an RDP Server on macOS in Joyeer
 date: 2026-12-24
 author: Qing Xu
 tags: [joyeer, rdp, macos]
-summary: Why I got tired of VNC from Windows to macOS and wrote a native macOS RDP server for mstsc.exe in Joyeer.
+summary: I wanted to type my Mac's address into Remote Desktop on Windows. That meant writing an RDP server, and eventually changing the Joyeer compiler.
 ---
 
 # Building an RDP Server on macOS in Joyeer
 
 ![Windows Remote Desktop Connection (mstsc.exe) connecting to macOS via Joyeer Remote Desktop](/assets/windows-rdp-macos.gif)
 
-My main machine is a Windows PC, and I keep a Mac around for macOS builds and testing. Every time I want to remote into the Mac from Windows, the experience is worse than it should be.
+I do most of my work on Windows. When I need to build or test something on macOS, I'd like to hit `Win+R`, type `mstsc`, and enter my Mac's address.
 
-Windows already ships with `mstsc.exe`. It is fast, handles HiDPI properly, decodes H.264 on the GPU, and needs zero installation. On macOS, Apple's built-in Screen Sharing only speaks VNC.
+The catch is that macOS doesn't come with an RDP server.
 
-I tried sticking with VNC for a while. It is fine for clicking a button or checking a terminal, but actually working inside it gets old fast. Scrolling a browser or dragging a window feels choppy because VNC sends bitmap updates instead of a real video stream. Moving the mouse has noticeable lag when the cursor is baked into the screen frames. Resizing the window usually gives you black bars or blurry scaling, and fighting `Ctrl` vs `Cmd` every time you copy and paste is annoying. Third-party remote apps exist, but I did not want another account, background daemon, or separate client on Windows when `mstsc.exe` is already there.
+I used a VNC viewer with macOS Screen Sharing for a while. It was fine for checking whether a build had finished. I noticed the lag when I had to scroll back through the build log to find the first error.
 
-So I wrote [joyeer-remote-desktop](https://github.com/joyeer-lang/joyeer-remote-desktop), a macOS RDP server in [Joyeer](https://github.com/joyeer-lang/joyeer) that `mstsc.exe` can connect to directly.
+I already liked the Windows client, so I wrote [an RDP server for the Mac](https://github.com/joyeer-lang/joyeer-remote-desktop) in [Joyeer](https://github.com/joyeer-lang/joyeer). It runs in the Mac's menu bar. There's nothing to install on Windows.
 
-## Why RDP works better than VNC here
+[Download Joyeer Remote Desktop for macOS](https://github.com/joyeer-lang/joyeer-remote-desktop/releases)
 
-With RDP (`[MS-RDPBCGR]` and `[MS-RDPEGFX]`), the hard parts are already supported by the built-in Windows client.
+## The mouse shouldn't have to wait for a video frame
 
-Instead of pushing bitmap tiles over TCP, the server streams hardware-encoded H.264 (`AVC420`) and `mstsc.exe` decodes it with D3D11 on Windows. The mouse cursor does not ride inside the video frames either. The server hides it from screen capture and sends `NSCursor` bitmaps over RDP's pointer channel (`CAPSTYPE_LARGE_POINTER`), so moving the mouse feels local. On macOS, `CGVirtualDisplay` lets the display resolution follow the client window instead of stretching a fixed screen. And since the server translates Windows XT scancodes before calling `CGEventPost`, I added a keymap option that maps `Ctrl` to `Cmd`, `Win` to `Ctrl`, and `Alt` to `Opt`.
+Say you move the mouse across an empty desktop. If the Mac draws the pointer into the screen capture, that little movement has to make a round trip. Windows sends the mouse position to the Mac, the Mac draws the pointer, and you wait for the next frame to come back just to see where you're pointing.
 
-## How it is built
+I leave the pointer out of the capture. When its shape changes, say from an arrow to an I-beam, the server sends the new shape to `mstsc.exe`. Windows draws it locally. You still have to wait for the Mac to respond to a click, but you don't have to wait to see the pointer move.
 
-The pipeline stays short and avoids copying raw pixels on the CPU:
+Some VNC viewers can do that too. What I liked about RDP was that the client I already had could also play an H.264 stream from the Mac's hardware encoder. That's useful when a whole window's worth of text is scrolling.
+
+Here's the path a frame takes. The Mac can pass the capture buffer straight to the encoder without copying the raw pixels on the CPU:
 
 ```text
 ScreenCaptureKit (IOSurface)
@@ -38,24 +40,16 @@ VideoToolbox (hardware H.264, no B-frames)
 Joyeer RDP stack (MS-RDPBCGR / MS-RDPEGFX AVC420 / OpenSSL 3 TLS)
         |
         v
-Windows mstsc.exe (hardware D3D11 decode)
+Windows mstsc.exe (H.264 decode)
 ```
 
-On the Mac, `ScreenCaptureKit` passes GPU-backed `IOSurface` frames straight into `VideoToolbox`, and Joyeer only touches the compressed Annex-B packets and RDP control PDUs over OpenSSL 3 TLS.
+## Getting rid of the Objective-C wrapper
 
-At first I used small Objective-C and C glue files for the Apple frameworks, then kept adding what was missing to Joyeer until I could delete all of them. That ended up being the best side effect of building this, and it is also a good way to see what Joyeer can actually do in systems code.
+The first version had a little C and Objective-C code between Joyeer and the Apple frameworks. One reason was that I could call the encoder from Joyeer, but I also needed the encoder to call me back.
 
-### Calling macOS frameworks directly
-
-Joyeer lets you describe C-layout structs with `@c_struct()` and export native C function pointers with `@c_callback()`. That means CoreGraphics types and VideoToolbox's asynchronous encode callback live directly in `.joyeer` files instead of a separate C wrapper:
+VideoToolbox takes a C function pointer. When it's done encoding a frame, it calls that function on its own thread. I added `@c_callback()` to Joyeer so I could pass it a Joyeer function. Here's the start of [that callback](https://github.com/joyeer-lang/joyeer-remote-desktop/blob/main/hal/host_hal.joyeer):
 
 ```joyeer
-@c_struct()
-private struct CGPoint {
-    let x: Double
-    let y: Double
-}
-
 @c_callback()
 private func onVtEncodeOutput(
     sessionPtr: Int,
@@ -66,40 +60,19 @@ private func onVtEncodeOutput(
 ): Void {
     if sessionPtr == 0 || status != 0 || sampleBuffer == 0 { return }
     if !hostCmSampleDataIsReady(sample: sampleBuffer) { return }
-    // Extract SPS/PPS + Annex-B H.264 bytes and queue for the RDP loop
+    let keyframe = isKeyframeSample(sampleBuffer: sampleBuffer)
+    let fmt = hostCmSampleFormatDesc(sample: sampleBuffer)
+    let block = hostCmSampleDataBuffer(sample: sampleBuffer)
+    if fmt == 0 || block == 0 { return }
+    // ...
 }
 ```
 
-Together with `@c_extern`, `@c_indirect()` (for Objective-C `objc_msgSend`), and `--link-framework`, the whole macOS HAL compiles straight to native ARM64 code with zero C or Objective-C source files.
+The rest of the callback pulls the compressed bytes out of `sampleBuffer` and puts them in the format the RDP client expects. By the time the session code sees a frame, it's already H.264.
 
-### Deterministic cleanup without a GC
+## What happens if I close the Remote Desktop window?
 
-In a 60 fps streaming server, you do not want a garbage collector pausing the loop or leaving OS handles dangling when a client drops. In Joyeer, any `struct` with a `deinit()` is noncopyable and runs its cleanup deterministically when its owner goes out of scope:
-
-```joyeer
-public struct MacHostSession {
-    private var handle: Int
-    private let foreignGuard: HostForeignGuard
-
-    deinit() {
-        if self.handle > 0 {
-            nativeHostDestroy(handle: self.handle)
-            &self.handle = 0
-        }
-    }
-
-    public borrowing func startCapture(): Result<Void, HostHalError> {
-        let rc = nativeHostStartCapture(handle: self.handle)
-        // ...
-    }
-}
-```
-
-Methods declare whether they borrow (`borrowing`), mutate (`mutating` / `inout` with `&`), or take ownership (`consuming` with `consume`). When an RDP session ends, `MacHostSession` tears down ScreenCaptureKit and VideoToolbox in order, right before `foreignGuard` releases its callback slot.
-
-### Moving work across tasks with bounded channels
-
-Screen capture and encoding run on a dedicated task connected to the RDP network loop through a bounded channel. Ownership transfer is explicit at the call site:
+The capture task hands frames to the [RDP session loop](https://github.com/joyeer-lang/joyeer-remote-desktop/blob/main/rdp/session/session.joyeer) through a channel. I gave it room for two events. If the network falls behind, I'd rather have the capture task wait than queue up a few seconds of desktop history.
 
 ```joyeer
 var capSender: ChannelSender<RdpCaptureEvent>
@@ -113,14 +86,44 @@ let captureTask = spawn(function: rdpCaptureWorker, input: consume RdpCaptureInp
     maxFrames: options.maxFrames))
 ```
 
-Once `capSender` is moved into `rdpCaptureWorker` with `consume`, the session loop cannot touch it anymore. The compiler enforces single ownership across threads, and the bounded capacity naturally applies backpressure if the network slows down.
+`consume capSender` moves the sending end into the worker's input. If I try to send anything through `capSender` from the session loop after that, the compiler rejects it. The loop keeps the receiving end.
 
-Implementing `[MS-RDPEUDP]` also pushed us to add IPv4 UDP support to Joyeer's `System` standard library.
+Suppose I disconnect while the worker is blocked on a full channel. The session loop won't read another frame. If it calls `join()` now, it'll wait for the worker to exit, and the worker will wait for the loop to make room.
 
-To make it usable day to day, it packages as a small macOS menu bar app written directly against AppKit from Joyeer. It checks Screen Recording and Accessibility permissions, lists your Mac's LAN IPs so you can copy one straight into `mstsc.exe`, and saves your bitrate, FPS, and keymap settings.
+That's why the first two lines here are in this order:
+
+```joyeer
+consume capReceiver.close()
+let _produced = consume captureTask.join()
+consume conn.close()
+consume hostSession.close()
+```
+
+Closing the receiver wakes up the blocked sender. Its `send()` returns an error, the worker exits, and `join()` can return.
+
+There's one more thread to account for: VideoToolbox can still call back into Joyeer. Here's the relevant part of `MacHostSession`:
+
+```joyeer
+public struct MacHostSession {
+    private var handle: Int
+    private let foreignGuard: HostForeignGuard
+
+    deinit() {
+        if self.handle > 0 {
+            nativeHostDestroy(handle: self.handle)
+            &self.handle = 0
+        }
+    }
+    // ...
+}
+```
+
+The field to watch is `foreignGuard`, even though `deinit()` never mentions it. Joyeer runs the body of `deinit()` before it destroys the fields. That gives the server time to stop capture and shut down the encoder while the callback is still registered with the Joyeer runtime. Only then does the guard release the callback slot.
 
 ## Trying it
 
-If you have an Apple Silicon Mac and a Windows PC on the same network, you can build it from [github.com/joyeer-lang/joyeer-remote-desktop](https://github.com/joyeer-lang/joyeer-remote-desktop), grant Screen Recording and Accessibility permissions, switch access from **This Mac Only** to **All Interfaces**, and connect from `mstsc.exe` using `<mac-ip>:3389`.
+**The server doesn't authenticate clients yet.** TLS encrypts the connection, but anyone who can reach the port can control the Mac. Use an isolated network you trust. Don't expose it to the internet.
 
-Traffic is encrypted with TLS, but client authentication is not implemented yet, so only run it on a trusted local network.
+On an Apple Silicon Mac, [build the menu bar app](https://github.com/joyeer-lang/joyeer-remote-desktop#macos-menu-bar-app) and grant it Screen Recording and Accessibility permissions. It listens on localhost by default. Stop the server, choose **Access → All Interfaces**, then start it again.
+
+On Windows, hit `Win+R`, type `mstsc`, and enter the address from the Mac's menu bar.
