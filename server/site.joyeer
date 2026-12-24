@@ -637,7 +637,10 @@ func renderPage(site: SiteConfig, pageTitle: String, body: String, headings: bor
     &page.push(text: "<link rel=\"icon\" type=\"image/png\" href=\"/assets/logo.png\">\n")
     &page.push(text: "<title>" + escapeHtml(text: fullTitle) + "</title>\n<style>\n")
     &page.push(text: stylesheet())
-    &page.push(text: "</style>\n</head>\n<body>\n")
+    &page.push(text: "</style>\n")
+    &page.push(text: "<script async src=\"https://cdn.telemetrydeck.com/websdk/telemetrydeck.min.js\" " +
+        "data-app-id=\"01D535D6-6A88-4721-A149-EF2CBFCBCC04\"></script>\n")
+    &page.push(text: "</head>\n<body>\n")
     &page.push(text: "<header class=\"topbar\"><div class=\"topbar-left\"><a class=\"brand\" href=\"/\"><img class=\"brand-logo\" src=\"/assets/logo.png\" alt=\"\" width=\"24\" height=\"24\"><span>" +
         escapeHtml(text: site.title) + "</span></a>" + topNavHtml + "</div>" + actionsHtml + "</header>\n")
     if hasSidebar {

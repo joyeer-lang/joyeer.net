@@ -118,6 +118,14 @@ CLI flags override environment variables, which override defaults:
 | `/<page>` | Serves `content/<page>.md` (or redirects legacy top-level spec URLs like `/00-preamble.md` → `/specs/00-preamble.md` with `301`) |
 | `/healthz` | `200 OK` (`ok\n`) for container / load-balancer health probes |
 
+## Visitor analytics
+
+HTML pages load the [TelemetryDeck Web SDK](https://docs.telemetrydeck.com/sdk/official-sdk/web-setup/).
+Use daily unique visitors rather than page views to estimate audience size.
+Identifiers rotate daily, so a returning visitor can count again the next day.
+Loopback previews are marked as test traffic. RSS, static files and health
+probes do not load the SDK.
+
 ## Deploying
 
 See `deploy/Dockerfile` (for Azure Container Apps / App Service) or `deploy/joyeer-net.service` + `deploy/Caddyfile` (for a Linux VM with automatic HTTPS).
