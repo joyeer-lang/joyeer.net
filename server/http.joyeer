@@ -1,0 +1,202 @@
+import Foundation
+import System
+
+// Just enough HTTP/1.1 for joyeer.net: one request per connection, GET and
+// HEAD only, conditional ETag / 304 support, redirects, and every response
+// closes the connection. There is no keep-alive, no request body, no chunked
+// encoding and no TLS (terminate TLS at a reverse proxy such as Caddy, nginx,
+// or Azure Container Apps ingress).
+
+let maximumHeadBytes: Int = 16384
+private let headTimeoutMillis: Int = 5000
+private let receiveChunk: Int = 4096
+
+struct Request {
+    let method: String
+    let target: String
+}
+
+enum HeadError {
+    Closed,
+    TooLarge,
+    TimedOut,
+    Clock(HostQueryError),
+    Network(NetworkError),
+}
+
+// Offset just past the first blank line ("\r\n\r\n" or "\n\n") at or after `from`, or -1.
+private func findHeadEnd(text: String, from: Int): Int {
+    var index = from
+    while index < text.count {
+        if text[index] == 10 {
+            if index + 1 < text.count && text[index + 1] == 10 { return index + 2 }
+            if index + 2 < text.count && text[index + 1] == 13 && text[index + 2] == 10 { return index + 3 }
+        }
+        index = index + 1
+    }
+    return -1
+}
+
+private func readHeadClock(): Result<Int, HeadError> {
+    return match monotonicMilliseconds() {
+        .Ok(now) => .Ok(now),
+        .Err(error) => .Err(.Clock(error)),
+    }
+}
+
+// All receives share one deadline. A partial read does not extend it.
+func readRequestHead(connection: TcpConnection): Result<String, HeadError> {
+    let started = readHeadClock()?
+    var head = ""
+    var scanFrom = 0
+    while head.count <= maximumHeadBytes {
+        let elapsed = readHeadClock()? - started
+        if elapsed >= headTimeoutMillis { return .Err(.TimedOut) }
+        let received = tcpReceive(connection: connection, maximumBytes: receiveChunk,
+            timeoutMillis: headTimeoutMillis - elapsed)
+        match received {
+            .Ok(chunk) => {
+                if chunk.count == 0 { return .Err(.Closed) }
+                head = head + chunk
+                let end = findHeadEnd(text: head, from: scanFrom)
+                if end >= 0 {
+                    if readHeadClock()? - started >= headTimeoutMillis { return .Err(.TimedOut) }
+                    return .Ok(substring(text: head, start: 0, end: end))
+                }
+                // A terminator split across two reads starts at most three bytes back.
+                scanFrom = head.count - 3
+                if scanFrom < 0 { scanFrom = 0 }
+            },
+            .Err(error) => {
+                match error {
+                    .TimedOut(_) => { return .Err(.TimedOut) },
+                    _ => { return .Err(.Network(error)) },
+                }
+            },
+        }
+    }
+    return .Err(.TooLarge)
+}
+
+private func indexOfByte(text: String, byte: UInt8, from: Int): Int {
+    var index = from
+    while index < text.count {
+        if text[index] == byte { return index }
+        index = index + 1
+    }
+    return -1
+}
+
+private func asciiLower(byte: UInt8): UInt8 {
+    if byte >= 65 && byte <= 90 { return byte + 32 }
+    return byte
+}
+
+func equalsAsciiIgnoreCase(left: String, right: String): Bool {
+    if left.count != right.count { return false }
+    var index = 0
+    while index < left.count {
+        if asciiLower(byte: left[index]) != asciiLower(byte: right[index]) { return false }
+        index = index + 1
+    }
+    return true
+}
+
+// Parses "METHOD target HTTP/1.x" from the first line.
+func parseRequest(head: String): Optional<Request> {
+    var lineEnd = indexOfByte(text: head, byte: 10, from: 0)
+    if lineEnd < 0 { lineEnd = head.count }
+    if lineEnd > 0 && head[lineEnd - 1] == 13 { lineEnd = lineEnd - 1 }
+    let line = substring(text: head, start: 0, end: lineEnd)
+
+    let firstSpace = indexOfByte(text: line, byte: 32, from: 0)
+    if firstSpace <= 0 { return .None }
+    let secondSpace = indexOfByte(text: line, byte: 32, from: firstSpace + 1)
+    if secondSpace <= firstSpace + 1 { return .None }
+    let version = substring(text: line, start: secondSpace + 1, end: line.count)
+    if !startsWith(text: version, prefix: "HTTP/1.") { return .None }
+    if indexOfByte(text: version, byte: 32, from: 0) >= 0 { return .None }
+    return .Some(Request(
+        method: substring(text: line, start: 0, end: firstSpace),
+        target: substring(text: line, start: firstSpace + 1, end: secondSpace)))
+}
+
+// Returns the trimmed value of the first header matching `name` (ASCII
+// case-insensitive), or .None if absent.
+func findHeader(head: String, name: String): Optional<String> {
+    let firstEnd = indexOfByte(text: head, byte: 10, from: 0)
+    if firstEnd < 0 { return .None }
+    var lineStart = firstEnd + 1
+    while lineStart < head.count {
+        var lineEnd = indexOfByte(text: head, byte: 10, from: lineStart)
+        if lineEnd < 0 { lineEnd = head.count }
+        var contentEnd = lineEnd
+        if contentEnd > lineStart && head[contentEnd - 1] == 13 { contentEnd = contentEnd - 1 }
+        if contentEnd == lineStart { break }
+        let line = substring(text: head, start: lineStart, end: contentEnd)
+        let colon = indexOfByte(text: line, byte: 58, from: 0)
+        if colon > 0 {
+            let headerName = trimWhitespace(text: substring(text: line, start: 0, end: colon))
+            if equalsAsciiIgnoreCase(left: headerName, right: name) {
+                return .Some(trimWhitespace(text: substring(text: line, start: colon + 1, end: line.count)))
+            }
+        }
+        lineStart = lineEnd + 1
+    }
+    return .None
+}
+
+// True when an `If-None-Match` header matches `etag` (exact, weak, comma-list, or `*`).
+func etagMatches(headerValue: String, etag: String): Bool {
+    let trimmed = trimWhitespace(text: headerValue)
+    if trimmed == "*" { return true }
+    var start = 0
+    var index = 0
+    while index <= trimmed.count {
+        if index == trimmed.count || trimmed[index] == 44 {
+            var token = trimWhitespace(text: substring(text: trimmed, start: start, end: index))
+            if startsWith(text: token, prefix: "W/") || startsWith(text: token, prefix: "w/") {
+                token = substring(text: token, start: 2, end: token.count)
+            }
+            if token == etag { return true }
+            start = index + 1
+        }
+        index = index + 1
+    }
+    return false
+}
+
+// `extraHeaders` is zero or more complete "Name: value\r\n" lines. With
+// `sendBody` false (HEAD) the headers still describe the body that GET would send.
+func httpResponse(status: Int, reason: String, contentType: String, body: String,
+    sendBody: Bool, extraHeaders: String): String {
+    var head = "HTTP/1.1 " + decimalString(value: status) + " " + reason + "\r\n"
+    head = head + "Content-Type: " + contentType + "\r\n"
+    head = head + "Content-Length: " + decimalString(value: body.count) + "\r\n"
+    head = head + "Connection: close\r\n"
+    head = head + "X-Content-Type-Options: nosniff\r\n"
+    head = head + "Referrer-Policy: strict-origin-when-cross-origin\r\n"
+    if startsWith(text: contentType, prefix: "text/html") {
+        head = head + "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: https:; base-uri 'self'; form-action 'none'; frame-ancestors 'none'\r\n"
+    }
+    head = head + extraHeaders + "\r\n"
+    if sendBody { return head + body }
+    return head
+}
+
+func httpRedirect(status: Int, reason: String, location: String, sendBody: Bool): String {
+    let body = "<!doctype html><meta charset=\"utf-8\"><title>" + decimalString(value: status) + " " +
+        reason + "</title><p>Moved to <a href=\"" + escapeHtml(text: location) + "\">" +
+        escapeHtml(text: location) + "</a>.</p>\n"
+    let extra = "Location: " + location + "\r\nCache-Control: public, max-age=300\r\n"
+    return httpResponse(status: status, reason: reason, contentType: "text/html; charset=utf-8",
+        body: body, sendBody: sendBody, extraHeaders: extra)
+}
+
+func httpNotModified(extraHeaders: String): String {
+    var head = "HTTP/1.1 304 Not Modified\r\n"
+    head = head + "Connection: close\r\n"
+    head = head + "X-Content-Type-Options: nosniff\r\n"
+    head = head + extraHeaders + "\r\n"
+    return head
+}

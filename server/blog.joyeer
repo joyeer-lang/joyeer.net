@@ -1,0 +1,276 @@
+import Foundation
+import System
+
+// Blog discovery, metadata extraction, index rendering, post navigation, and
+// RSS 2.0 feed generation for joyeer.net.
+//
+// Posts live as `.md` files under `<content>/blog/`. Each post may begin with
+// `---` front matter (title, date, summary, author, tags, draft). If `date` is
+// omitted, a `YYYY-MM-DD-` filename prefix is used automatically. Posts are
+// sorted newest-first; `draft: true` posts are excluded from listings and feeds.
+
+struct BlogPost {
+    let slug: String
+    let fileName: String
+    let filePath: String
+    let href: String
+    let title: String
+    let date: String
+    let summary: String
+    let author: String
+    let tags: [String]
+    let draft: Bool
+}
+
+private func isAsciiDigit(byte: UInt8): Bool {
+    return byte >= 48 && byte <= 57
+}
+
+// Extracts `YYYY-MM-DD` when `name` starts with `YYYY-MM-DD-`.
+private func dateFromFileName(name: String): String {
+    if name.count < 11 { return "" }
+    if isAsciiDigit(byte: name[0]) && isAsciiDigit(byte: name[1]) &&
+        isAsciiDigit(byte: name[2]) && isAsciiDigit(byte: name[3]) &&
+        name[4] == 45 &&
+        isAsciiDigit(byte: name[5]) && isAsciiDigit(byte: name[6]) &&
+        name[7] == 45 &&
+        isAsciiDigit(byte: name[8]) && isAsciiDigit(byte: name[9]) &&
+        name[10] == 45 {
+        return substring(text: name, start: 0, end: 10)
+    }
+    return ""
+}
+
+// Returns > 0 when `left` should appear before `right` (newest first).
+private func comparePostsNewestFirst(left: BlogPost, right: BlogPost): Int {
+    let dateOrder = compareAscii(left: left.date, right: right.date)
+    if dateOrder != 0 { return 0 - dateOrder }
+    return 0 - compareAscii(left: left.fileName, right: right.fileName)
+}
+
+private func sortPostsNewestFirst(posts: inout [BlogPost]) {
+    var index = 1
+    while index < posts.count {
+        let current = posts[index]
+        var pos = index - 1
+        while pos >= 0 && comparePostsNewestFirst(left: posts[pos], right: current) > 0 {
+            &posts[pos + 1] = posts[pos]
+            pos = pos - 1
+        }
+        &posts[pos + 1] = current
+        index = index + 1
+    }
+}
+
+private func loadBlogPostMeta(blogDir: String, fileName: String): Optional<BlogPost> {
+    let fullPath = match joinPath(base: blogDir, path: fileName) {
+        .Ok(p) => p,
+        .Err(_) => { return .None },
+    }
+    if !isRegularFile(path: fullPath) { return .None }
+    let prefix = match readFilePrefix(path: fullPath, maximumBytes: 8192) {
+        .Ok(text) => text,
+        .Err(_) => { return .None },
+    }
+    let fm = parseFrontMatter(source: prefix)
+    if fm.draft { return .None }
+
+    let slug = substring(text: fileName, start: 0, end: fileName.count - 3)
+    var title = fm.title
+    if title.count == 0 {
+        title = firstHeading(source: prefix)
+    }
+    if title.count == 0 {
+        title = slug
+    }
+    var date = fm.date
+    if date.count == 0 {
+        date = dateFromFileName(name: fileName)
+    }
+    var summary = fm.summary
+    if summary.count == 0 {
+        summary = firstParagraphSummary(body: fm.body, maxChars: 200)
+    }
+
+    return .Some(BlogPost(
+        slug: slug,
+        fileName: fileName,
+        filePath: fullPath,
+        href: "/blog/" + slug,
+        title: title,
+        date: date,
+        summary: summary,
+        author: fm.author,
+        tags: fm.tags,
+        draft: fm.draft
+    ))
+}
+
+func discoverBlogPosts(blogDir: String): [BlogPost] {
+    var posts: [BlogPost] = []
+    if !isDirectory(path: blogDir) { return posts }
+    let listed: [String] = match listDirectory(path: blogDir) {
+        .Ok(names) => names,
+        .Err(_) => [],
+    }
+    var index = 0
+    while index < listed.count {
+        let name = listed[index]
+        if isSafeSegment(segment: name) && endsWith(text: name, suffix: ".md") &&
+            name != "index.md" && name != "README.md" {
+            match loadBlogPostMeta(blogDir: blogDir, fileName: name) {
+                .Some(post) => { &posts.append(element: post) },
+                .None => { },
+            }
+        }
+        index = index + 1
+    }
+    sortPostsNewestFirst(posts: &posts)
+    return posts
+}
+
+func findBlogPostIndex(posts: borrowing [BlogPost], slug: String): Int {
+    var index = 0
+    while index < posts.count {
+        if posts[index].slug == slug { return index }
+        index = index + 1
+    }
+    return -1
+}
+
+private func renderTagsHtml(tags: borrowing [String]): String {
+    if tags.count == 0 { return "" }
+    var out = newTextBuilder()
+    &out.push(text: "<span class=\"tag-list\">")
+    var index = 0
+    while index < tags.count {
+        &out.push(text: "<span class=\"tag\">" + escapeHtml(text: tags[index]) + "</span>")
+        index = index + 1
+    }
+    &out.push(text: "</span>")
+    return out.build()
+}
+
+func renderBlogPostMetaHtml(post: BlogPost): String {
+    if post.date.count == 0 && post.author.count == 0 && post.tags.count == 0 { return "" }
+    var out = newTextBuilder()
+    &out.push(text: "<div class=\"post-meta\">")
+    var wrote = false
+    if post.date.count != 0 {
+        &out.push(text: "<time datetime=\"" + escapeHtml(text: post.date) + "\">" +
+            escapeHtml(text: post.date) + "</time>")
+        wrote = true
+    }
+    if post.author.count != 0 {
+        if wrote { &out.push(text: "<span class=\"meta-sep\" aria-hidden=\"true\">·</span>") }
+        &out.push(text: "<span class=\"post-author\">" + escapeHtml(text: post.author) + "</span>")
+        wrote = true
+    }
+    if post.tags.count != 0 {
+        if wrote { &out.push(text: "<span class=\"meta-sep\" aria-hidden=\"true\">·</span>") }
+        &out.push(text: renderTagsHtml(tags: post.tags))
+    }
+    &out.push(text: "</div>\n")
+    return out.build()
+}
+
+func renderBlogIndexHtml(posts: borrowing [BlogPost], introHtml: String): String {
+    var out = newTextBuilder()
+    if introHtml.count != 0 {
+        &out.push(text: introHtml)
+    } else {
+        &out.push(text: "<h1>Blog</h1>\n<p class=\"lead\">Release notes, design deep dives, and updates from the Joyeer language project.</p>\n")
+    }
+    if posts.count == 0 {
+        &out.push(text: "<p class=\"empty-state\">No posts published yet.</p>\n")
+        return out.build()
+    }
+    &out.push(text: "<div class=\"post-list\">\n")
+    var index = 0
+    while index < posts.count {
+        let post = posts[index]
+        &out.push(text: "<article class=\"post-card\">\n")
+        &out.push(text: "<h2 class=\"post-card-title\"><a href=\"" + escapeHtml(text: post.href) + "\">" +
+            escapeHtml(text: post.title) + "</a></h2>\n")
+        &out.push(text: renderBlogPostMetaHtml(post: post))
+        if post.summary.count != 0 {
+            &out.push(text: "<p class=\"post-summary\">" + escapeHtml(text: post.summary) + "</p>\n")
+        }
+        &out.push(text: "</article>\n")
+        index = index + 1
+    }
+    &out.push(text: "</div>\n")
+    return out.build()
+}
+
+func renderRecentPostsHtml(posts: borrowing [BlogPost], limit: Int): String {
+    if posts.count == 0 || limit <= 0 { return "" }
+    let shown = if posts.count < limit { posts.count } else { limit }
+    var out = newTextBuilder()
+    &out.push(text: "<section class=\"recent-posts\">\n<div class=\"section-head\"><h2>Latest from the Blog</h2><a href=\"/blog/\">All posts &rarr;</a></div>\n<ul class=\"recent-list\">\n")
+    var index = 0
+    while index < shown {
+        let post = posts[index]
+        &out.push(text: "<li>")
+        if post.date.count != 0 {
+            &out.push(text: "<time class=\"recent-date\" datetime=\"" + escapeHtml(text: post.date) + "\">" +
+                escapeHtml(text: post.date) + "</time>")
+        }
+        &out.push(text: "<a href=\"" + escapeHtml(text: post.href) + "\">" + escapeHtml(text: post.title) + "</a>")
+        &out.push(text: "</li>\n")
+        index = index + 1
+    }
+    &out.push(text: "</ul>\n</section>\n")
+    return out.build()
+}
+
+func renderBlogPagerHtml(posts: borrowing [BlogPost], currentIndex: Int): String {
+    if posts.count < 2 || currentIndex < 0 { return "" }
+    var out = newTextBuilder()
+    &out.push(text: "<nav class=\"pager\" aria-label=\"Post navigation\">\n")
+    if currentIndex > 0 {
+        let newer = posts[currentIndex - 1]
+        &out.push(text: "<a class=\"pager-prev\" href=\"" + escapeHtml(text: newer.href) +
+            "\"><span class=\"pager-label\">Newer</span><span class=\"pager-title\">" +
+            escapeHtml(text: newer.title) + "</span></a>\n")
+    } else {
+        &out.push(text: "<span></span>\n")
+    }
+    if currentIndex + 1 < posts.count {
+        let older = posts[currentIndex + 1]
+        &out.push(text: "<a class=\"pager-next\" href=\"" + escapeHtml(text: older.href) +
+            "\"><span class=\"pager-label\">Older</span><span class=\"pager-title\">" +
+            escapeHtml(text: older.title) + "</span></a>\n")
+    }
+    &out.push(text: "</nav>\n")
+    return out.build()
+}
+
+func renderRssFeed(siteTitle: String, siteUrl: String, posts: borrowing [BlogPost]): String {
+    let base = stripTrailingSlash(url: siteUrl)
+    var out = newTextBuilder()
+    &out.push(text: "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    &out.push(text: "<rss version=\"2.0\">\n<channel>\n")
+    &out.push(text: "<title>" + escapeHtml(text: siteTitle + " Blog") + "</title>\n")
+    &out.push(text: "<link>" + escapeHtml(text: base + "/blog/") + "</link>\n")
+    &out.push(text: "<description>Updates, articles, and release notes from " + escapeHtml(text: siteTitle) + ".</description>\n")
+    var index = 0
+    while index < posts.count && index < 30 {
+        let post = posts[index]
+        let link = base + post.href
+        &out.push(text: "<item>\n")
+        &out.push(text: "<title>" + escapeHtml(text: post.title) + "</title>\n")
+        &out.push(text: "<link>" + escapeHtml(text: link) + "</link>\n")
+        &out.push(text: "<guid isPermaLink=\"true\">" + escapeHtml(text: link) + "</guid>\n")
+        if post.summary.count != 0 {
+            &out.push(text: "<description>" + escapeHtml(text: post.summary) + "</description>\n")
+        }
+        if post.date.count != 0 {
+            &out.push(text: "<pubDate>" + escapeHtml(text: post.date) + "</pubDate>\n")
+        }
+        &out.push(text: "</item>\n")
+        index = index + 1
+    }
+    &out.push(text: "</channel>\n</rss>\n")
+    return out.build()
+}

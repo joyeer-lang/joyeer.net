@@ -1,0 +1,14 @@
+schema-version = 1
+
+[module]
+name = "joyeer.site"
+kind = "bin"
+output = "joyeer-site"
+sources = [
+  "server/main.joyeer",
+  "server/http.joyeer",
+  "server/markdown.joyeer",
+  "server/blog.joyeer",
+  "server/site.joyeer",
+]
+dependencies = ["System", "Foundation"]

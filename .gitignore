@@ -1,0 +1,23 @@
+# Build outputs
+build/
+dist/
+target/
+.fern/
+*.exe
+*.pdb
+*.obj
+*.o
+*.ilk
+joyeer-site
+web-server
+
+# Synced specification files (populated by scripts/sync-specs.py)
+specs/
+
+# Python / OS / Editor
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
